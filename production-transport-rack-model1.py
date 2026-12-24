@@ -39,11 +39,12 @@ pip install numpy pandas scipy matplotlib
 
 Run
 ---
-python model1_bywall_milp.py
+python production-transport-rack-model1.py
 """
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -148,6 +149,33 @@ def create_example_instance() -> ProblemData:
 # 2. MILP MODEL
 # ============================================================
 
+def validated_incumbent(result, A, lb, ub, integrality, lows, highs,
+                        tolerance=1e-5) -> bool:
+    """Check returned vectors against bounds, integrality and every constraint."""
+    solution = getattr(result, "x", None)
+    if result.status not in (0, 1) or solution is None:
+        return False
+    solution = np.asarray(solution)
+    if solution.shape != lb.shape or not np.isfinite(solution).all():
+        return False
+    if np.any(solution < lb - tolerance) or np.any(solution > ub + tolerance):
+        return False
+    integer_values = solution[integrality != 0]
+    if np.any(np.abs(integer_values - np.rint(integer_values)) > tolerance):
+        return False
+    activity = A @ solution
+    return bool(np.all(activity >= np.asarray(lows) - tolerance)
+                and np.all(activity <= np.asarray(highs) + tolerance))
+
+
+def termination_label(result, has_incumbent):
+    if has_incumbent:
+        return "Optimal" if result.status == 0 else "Feasible incumbent (limit reached)"
+    if result.status == 2:
+        return "Infeasible (proved)"
+    return "No validated incumbent (feasibility unknown)"
+
+
 def solve_model(
     data: ProblemData,
     weights: ObjectiveWeights,
@@ -156,7 +184,8 @@ def solve_model(
 ) -> Tuple[object, Optional[pd.DataFrame], Optional[Dict[str, float]]]:
 
     n = data.n
-    R = data.num_candidate_racks
+    # Identical racks are interchangeable; smaller limits need fewer variables.
+    R = data.num_candidate_racks if max_racks is None else min(data.num_candidate_racks, max_racks)
     T = list(range(data.horizon + 1))
     cycle = data.rack_cycle
 
@@ -556,10 +585,11 @@ def solve_model(
         },
     )
 
-    if not result.success:
-        return result, None, None
-
+    # A time-limited MILP can still have a valid incumbent. Do not equate
+    # a non-optimal termination with proven infeasibility.
     solution = result.x
+    if not validated_incumbent(result, A, lb, ub, integrality, lows, highs):
+        return result, None, None
 
     # --------------------------------------------------------
     # Extract solution
@@ -618,10 +648,10 @@ def solve_model(
                 round(float(solution[install[i]]), 3),
 
             "Site waiting":
-                round(float(solution[site_wait[i]]), 3),
+                round(float(solution[install[i]] - arrival), 3),
 
             "Lateness":
-                round(float(solution[lateness[i]]), 3),
+                round(float(solution[install[i]] - data.target_install[i]), 3),
 
             "Rack return":
                 int(rack_return),
@@ -630,21 +660,23 @@ def solve_model(
     schedule = pd.DataFrame(records)
 
     summary = {
-        "Status": result.message,
+        "Status": termination_label(result, True),
+        "Solver message": result.message,
+        "MIP gap": getattr(result, "mip_gap", None),
         "Objective value":
             round(float(result.fun), 3),
 
         "Racks used":
-            int(round(solution[u].sum())),
+            int(schedule["Rack"].nunique()),
 
         "Total lateness":
-            round(float(solution[lateness].sum()), 3),
+            round(float(schedule["Lateness"].sum()), 3),
 
         "Total site waiting":
-            round(float(solution[site_wait].sum()), 3),
+            round(float(schedule["Site waiting"].sum()), 3),
 
         "Production makespan":
-            round(float(solution[cmax]), 3),
+            round(float(schedule["Production finish"].max()), 3),
     }
 
     return result, schedule, summary
@@ -676,6 +708,8 @@ def plot_schedule(
             - row["Production start"],
             left=row["Production start"],
             height=0.30,
+            color="#2878B5",
+            label="Production" if row_idx == 0 else None,
         )
 
         # Transportation
@@ -684,6 +718,8 @@ def plot_schedule(
             row["Arrival"] - row["Departure"],
             left=row["Departure"],
             height=0.16,
+            color="#E69F00",
+            label="Outbound transport" if row_idx == 0 else None,
         )
 
         # Installation
@@ -691,13 +727,17 @@ def plot_schedule(
             row["Actual install"],
             row_idx,
             marker="x",
+            color="#202020",
             s=60,
+            label="Installation" if row_idx == 0 else None,
         )
 
     ax.set_yticks(range(len(schedule)))
     ax.set_yticklabels(schedule["Panel"])
 
-    ax.set_xlabel("Time")
+    ax.set_xlabel("Time (abstract units)")
+    ax.invert_yaxis()
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.13), ncol=3, frameon=False)
     ax.set_ylabel("Panel")
 
     ax.set_title(
@@ -713,7 +753,7 @@ def plot_schedule(
         bbox_inches="tight"
     )
 
-    plt.show()
+    plt.close(fig)
 
 
 # ============================================================
@@ -724,6 +764,7 @@ def rack_sensitivity_experiment(
     data: ProblemData,
     weights: ObjectiveWeights,
     output_dir: Path,
+    time_limit: float = 30.0,
 ) -> pd.DataFrame:
 
     rows = []
@@ -737,12 +778,15 @@ def rack_sensitivity_experiment(
             data=data,
             weights=weights,
             max_racks=rack_limit,
+            time_limit=time_limit,
         )
 
         if schedule is None:
             rows.append({
                 "Rack limit": rack_limit,
-                "Feasible": False,
+                "Feasible": False if result.status == 2 else None,
+                "Status": termination_label(result, False),
+                "MIP gap": None,
                 "Racks used": np.nan,
                 "Total lateness": np.nan,
                 "Total site waiting": np.nan,
@@ -754,6 +798,8 @@ def rack_sensitivity_experiment(
             rows.append({
                 "Rack limit": rack_limit,
                 "Feasible": True,
+                "Status": termination_label(result, True),
+                "MIP gap": summary["MIP gap"],
                 "Racks used":
                     summary["Racks used"],
 
@@ -792,8 +838,15 @@ def rack_sensitivity_experiment(
 
 def main():
 
-    output_dir = Path("model1_outputs")
-    output_dir.mkdir(exist_ok=True)
+    parser = argparse.ArgumentParser(description="Run the synthetic rack scheduling study.")
+    parser.add_argument("--output-dir", type=Path, default=Path("model1_outputs"))
+    parser.add_argument("--time-limit", type=float, default=30.0,
+                        help="Seconds per MILP solve")
+    args = parser.parse_args()
+    if args.time_limit <= 0:
+        parser.error("--time-limit must be positive")
+    output_dir = args.output_dir
+    output_dir.mkdir(parents=True, exist_ok=True)
 
     data = create_example_instance()
 
@@ -812,12 +865,13 @@ def main():
     result, schedule, summary = solve_model(
         data=data,
         weights=weights,
+        time_limit=args.time_limit,
     )
 
     if schedule is None:
-        print("No feasible solution.")
+        print(termination_label(result, False))
         print(result.message)
-        return
+        return 2
 
     print("\nSUMMARY")
     print("-" * 70)
@@ -862,6 +916,7 @@ def main():
         data=data,
         weights=weights,
         output_dir=output_dir,
+        time_limit=args.time_limit,
     )
 
     print(
@@ -877,4 +932,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())
